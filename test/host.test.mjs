@@ -420,7 +420,7 @@ test('Host 扩展：接力模型、整卡文件、照片 AI 脱敏生成与对�
   }
 })
 
-test('Host 从旧 workbuddy 默认状态升级到 v2，且不会覆盖升级后的关闭选择', async () => {
+test('Host 从旧 workbuddy 默认状态升级到 v3，且不会覆盖升级后的关闭选择', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'dsh-tavern-migrate-'))
   const legacy = {
     version: 1,
@@ -448,7 +448,8 @@ test('Host 从旧 workbuddy 默认状态升级到 v2，且不会覆盖升级后�
     assert.equal(saved.status, 200)
     assert.equal(saved.body.features.modelHandoff, false)
     const persisted = JSON.parse(await readFile(join(temp, 'state', 'state.json'), 'utf8'))
-    assert.equal(persisted.version, 2)
+    assert.equal(persisted.version, 3)
+    assert.equal(persisted.context.autoInject, true)
     assert.equal(persisted.features.modelHandoff, false)
   } finally {
     harness.dispose()

@@ -1,16 +1,28 @@
 {
   "name": "@local/dsh-tavern",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "自包含的酒馆统一插件：角色卡面板、酒馆备卡/扮演/成人向预设、内置开场写作、回话排版、场景背景、模型接力与对话导航。",
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check",
+    "check:changelog": "node scripts/check-changelog.mjs",
+    "check:preset": "node scripts/check-preset.mjs cordis.patch.yml",
+    "test": "node --test test/*.test.mjs",
+    "verify": "pnpm run check:preset && pnpm run check:changelog && pnpm run check:client && pnpm run test"
+  },
+  "description": "自包含的酒馆统一插件：角色卡面板、酒馆备卡/扮演/成人向预设、内置开场写作、回话排版、场景背景、模型接力、对话导航；含 spell-writer 写作稿整合与 DSH Go 原生角色卡面板。",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "tavern",
     "sillytavern",
     "roleplay",
-    "character-card"
+    "character-card",
+    "dsh-go",
+    "mobile",
+    "android",
+    "spell-writer"
   ],
   "icon": "./icon.svg",
   "main": "./index.js",
@@ -26,19 +38,40 @@
   "files": [
     "index.js",
     "lib/cards.mjs",
+    "lib/age-safe.mjs",
     "lib/handoff.mjs",
     "lib/portrait.mjs",
     "lib/presets.mjs",
     "lib/rewind.mjs",
     "lib/parse-card.cjs",
+    "lib/worldbook.mjs",
+    "lib/tavern-context.mjs",
+    "lib/tavern-runtime.mjs",
+    "lib/tavern-store.mjs",
+    "lib/memory.mjs",
+    "lib/message-ops.mjs",
+    "lib/keyed-mutex.mjs",
+    "lib/portability.mjs",
+    "lib/session-ops-service.mjs",
+    "lib/state-store.mjs",
+    "lib/tavern-memory-store.mjs",
     "lib/client.js",
     "restrict.js",
     "tune.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "lib/anti-withdraw.mjs",
+    "lib/go-panel.mjs",
+    "lib/spell-writer.mjs",
+    "prompts"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sssdex/dsh-tavern.git"
+  },
+  "homepage": "https://github.com/sssdex/dsh-tavern#readme",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -53,8 +86,47 @@
       ]
     }
   },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "酒馆",
+      "en": "Tavern"
+    },
+    "icon": "book",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "tavern-open",
+          "label": {
+            "zh": "酒馆",
+            "en": "Tavern"
+          },
+          "icon": "book",
+          "effect": {
+            "type": "open",
+            "page": "panel:tavern"
+          }
+        }
+      ],
+      "panels": [
+        {
+          "id": "tavern",
+          "title": {
+            "zh": "酒馆角色卡",
+            "en": "Tavern cards"
+          },
+          "icon": "book",
+          "placement": [
+            "plugin",
+            "features",
+            "chat.panel"
+          ]
+        }
+      ]
+    }
+  },
   "engines": {
-    "dsh": "^0.3.0-rc.1"
+    "dsh": ">=0.3.0-rc.2 <0.4.0-0"
   },
   "license": "MIT"
 }

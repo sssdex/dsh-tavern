@@ -1,7 +1,20 @@
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
-const req = createRequire('D:/DeepSeek-DSH/profiles/desktop/package.json')
-const yaml = req('js-yaml')
+import path from 'node:path'
+import { resolveDshHome } from '../lib/portability.mjs'
+// 只读校验脚本：js-yaml 复用 DSH profile 自带依赖；profile 位置可配置，未配置时保持本机默认。
+const profilePackage = path.resolve(process.env.DSH_TAVERN_PROFILE_PACKAGE?.trim()
+  || path.join(resolveDshHome(undefined), 'profiles', 'desktop', 'package.json'))
+let req
+try { req = createRequire(profilePackage) } catch (error) {
+  console.error('check-preset: 无法定位 DSH profile 包清单 ' + profilePackage + '：' + String(error?.message ?? error))
+  process.exit(1)
+}
+let yaml
+try { yaml = req('js-yaml') } catch (error) {
+  console.error('check-preset: 无法从 ' + profilePackage + ' 解析 js-yaml（可用 DSH_TAVERN_PROFILE_PACKAGE 指向含 js-yaml 的 package.json）：' + String(error?.message ?? error))
+  process.exit(1)
+}
 const JsType = new yaml.Type('tag:yaml.org,2002:js', { kind: 'scalar', construct: d => ({ __js: d }) })
 const schema = yaml.DEFAULT_SCHEMA.extend([JsType])
 const file = process.argv[2]

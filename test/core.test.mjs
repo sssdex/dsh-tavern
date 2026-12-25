@@ -171,6 +171,33 @@ test('统一客户端 bundle：单模块 id 等于包名，含排版/场景开�
   assert.match(code, /rewind\.button/)
   assert.match(code, /forkSession\(sessionId, undefined, \{ atSeq: target\.seq \}\)/)
   assert.match(code, /\/session\/send/)
+  // M1 上下文：资料弹窗、只读预览、开场前绑定与分支继承
+  assert.match(code, /dsh-tavern-context/)
+  assert.match(code, /function TavernContextDialog/)
+  assert.match(code, /\/context\/session\/init/)
+  assert.match(code, /\/context\/binding\/save/)
+  assert.match(code, /\/context\/preview\?sessionId=/)
+  assert.match(code, /inheritFrom: sessionId/)
+  assert.match(code, /ctx\.preview\.tavernSection/)
+  // M2 消息级操作与每分支记忆：标题栏「消息 / 记忆」、楼层操作、版本切换、检索
+  assert.match(code, /dsh-tavern-story/)
+  assert.match(code, /function TavernStoryDialog/)
+  assert.match(code, /\/session\/ops\/run/)
+  assert.match(code, /\/session\/ops\/retry/)
+  assert.match(code, /\/session\/ops\/cancel/)
+  assert.match(code, /\/session\/memory\/search\?sessionId=/)
+  assert.match(code, /story\.variantPosition/)
+  assert.match(code, /atSeq: target\.seq/)
+  // 回退分支写入卡片对话列表后，客户端立即把含 conversations/cards 的响应并入侧边栏 store。
+  assert.match(code, /adoptServerState\(added\)/)
+  assert.match(code, /conversations: data && data\.conversations && Array\.isArray\(data\.conversations\[card\.id\]\)/)
+  // 生成中轮询状态、失败保留草稿、仅发送前失败显示重试
+  assert.match(code, /\/session\/ops\/status\?operationId=/)
+  assert.match(code, /setInterval\(function \(\) \{[\s\S]{0,220}reloadMessages\(\)\.catch/)
+  assert.match(code, /lastOp\.stage === 'send' && !lastOp\.acceptedAt/)
+  assert.match(code, /story\.stage\.generate/)
+  assert.equal((code.match(/setEditor\(null\)/g) || []).length, 2, '只有操作成功受理与用户主动取消编辑才清草稿；失败路径不得清空')
+  assert.match(code, /story\.guidancePending/)
   // 只有一个注册入口：旧 render/scene 的 load 外壳已剥掉（仅内嵌 factory）
   assert.equal((code.match(/^  window\.__ModuleLoader__\.load\(/gm) || []).length, 1)
   assert.ok(!/id:\s*["']dsh-tavern-render["']/.test(code))

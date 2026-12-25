@@ -11,7 +11,7 @@
  * 这里只注入 connection 与 llm；webServer / sessionController 用可选注入，
  * 拿不到就不注册对应能力，不让整个插件失活。
  */
-import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, copyFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from 'node:fs'
 import { readFile as readFileBytes } from 'node:fs/promises'
 import { dirname, join, resolve, basename, isAbsolute } from 'node:path'
 import { homedir } from 'node:os'
@@ -20,124 +20,53 @@ import { fileURLToPath } from 'node:url'
 import * as cards from './lib/cards.mjs'
 import * as portrait from './lib/portrait.mjs'
 import * as rewind from './lib/rewind.mjs'
-import { applyHandoff, DEFAULT_HANDOFF_ROUTES } from './lib/handoff.mjs'
+import { applyHandoff } from './lib/handoff.mjs'
+import { contentText } from './lib/rewind.mjs'
 import { BUILTIN_ADULT_PRESET_ID, getBuiltinOpeningPreset } from './lib/presets.mjs'
+import { createTavernStore, validSessionId, defaultBinding, MAX_GUIDE_CHARS, MAX_PERSONA_TEXT_CHARS, MAX_BOUND_WORLDBOOKS } from './lib/tavern-store.mjs'
+import {
+  TAVERN_CONTEXT_SECTION,
+  buildTavernAssembly,
+  chatMessagesFromEvents,
+  splitLiveInput,
+  splitPreviewInput,
+  normalizeContextSettings,
+  isTavernRuntimePreset,
+  hashText,
+} from './lib/tavern-runtime.mjs'
+import { normalizeWorldbook } from './lib/worldbook.mjs'
+import { createMemoryStore, createBranchStore } from './lib/tavern-memory-store.mjs'
+import { createStateStore, defaultState, FEATURE_KEYS, ENTRY_KEYS, HANDOFF_EFFORTS, MAX_CONVERSATIONS_PER_CARD } from './lib/state-store.mjs'
+import { createSessionOpsService } from './lib/session-ops-service.mjs'
+import { createKeyedMutex } from './lib/keyed-mutex.mjs'
+import { resolveDshHome } from './lib/portability.mjs'
+import {
+  SPELL_WRITER_REPLACEMENT_NOTICE,
+  SPELL_WRITER_RETIREMENT_NOTICE,
+  SPELL_WRITER_SECTION,
+  SPELL_WRITER_ORDER,
+  spellWriterSectionText,
+} from './lib/spell-writer.mjs'
+import { registerTavernGoPanel } from './lib/go-panel.mjs'
+import { antiWithdrawEnabled, keepReplyThroughReview } from './lib/anti-withdraw.mjs'
 
 export const name = 'dsh-tavern'
 export const inject = ['connection', 'llm']
+// 兼容旧引用：状态默认值/清洗已迁到 lib/state-store.mjs，入口仍导出 defaultState。
+export { defaultState }
 
 const ROUTE_PREFIX = '/api/tavern'
 const ART_ROUTE = '/dsh-tavern-scene'
 const ORIGINAL = Symbol.for('cordis.original')
 const TAVERN_PRESETS = new Set(['tavern-play', 'tavern-prep', 'tavern-adult'])
-const FEATURE_KEYS = ['presets', 'render', 'scene', 'modelHandoff']
-const ENTRY_KEYS = ['leftNav', 'footer', 'guide']
-const HANDOFF_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const STATE_VERSION = 2
-const MAX_CONVERSATIONS_PER_CARD = 200
 export const OPENING_PRESET_ID = BUILTIN_ADULT_PRESET_ID
 export const OPENING_PRESET_SOURCE_ID = 'builtin'
-
-function cloneHandoffDefaults() {
-  return {
-    opening: { ...DEFAULT_HANDOFF_ROUTES.opening },
-    continuation: { ...DEFAULT_HANDOFF_ROUTES.continuation },
-    effort: DEFAULT_HANDOFF_ROUTES.effort,
-  }
-}
-
-export function defaultState() {
-  return {
-    version: STATE_VERSION,
-    features: { presets: true, render: true, scene: true, modelHandoff: false },
-    entries: { leftNav: true, footer: true, guide: true },
-    workspacePath: 'E:\\酒馆',
-    openings: {},
-    conversations: {},
-    handoff: cloneHandoffDefaults(),
-    ai: { provider: '', model: '' },
-  }
-}
 
 function isObject(v) { return v !== null && typeof v === 'object' && !Array.isArray(v) }
 
 /** 返回随插件自带的开场写作预设，不读取任何外部插件。 */
 export function findOpeningPreset() {
   return getBuiltinOpeningPreset()
-}
-
-function sanitizeState(raw) {
-  const base = defaultState()
-  if (!isObject(raw)) return base
-  const features = {}
-  for (const key of FEATURE_KEYS) {
-    const value = isObject(raw.features) ? raw.features[key] : undefined
-    features[key] = typeof value === 'boolean' ? value : base.features[key]
-  }
-  const entries = {}
-  for (const key of ENTRY_KEYS) {
-    const value = isObject(raw.entries) ? raw.entries[key] : undefined
-    entries[key] = typeof value === 'boolean' ? value : base.entries[key]
-  }
-  const openings = {}
-  if (isObject(raw.openings)) {
-    for (const [id, index] of Object.entries(raw.openings)) {
-      if (cards.CARD_DIR_RE.test(id) && Number.isInteger(index) && index >= 0 && index <= 500) openings[id] = index
-    }
-  }
-  const handoff = cloneHandoffDefaults()
-  if (isObject(raw.handoff)) {
-    for (const key of ['opening', 'continuation']) {
-      const value = raw.handoff[key]
-      if (!isObject(value)) continue
-      if (typeof value.provider === 'string' && value.provider.trim() !== '') handoff[key].provider = value.provider.trim().slice(0, 120)
-      if (typeof value.model === 'string' && value.model.trim() !== '') handoff[key].model = value.model.trim().slice(0, 160)
-    }
-    if (typeof raw.handoff.effort === 'string' && HANDOFF_EFFORTS.includes(raw.handoff.effort)) handoff.effort = raw.handoff.effort
-  }
-  // v1 的旧默认值仍指向已失效的 workbuddy。旧 Host 退出前会用内存快照把已保存的
-  // v2 外观写回 v1；这里按内容识别那一版默认值，让新 Host 启动时自动恢复接力设置。
-  // 用户主动修改过路由或已在 v2 关闭开关时一律不动。
-  const isLegacyHandoff = (!Number.isInteger(raw.version) || raw.version < STATE_VERSION)
-    && raw.features?.modelHandoff === false
-    && raw.handoff?.opening?.provider === 'workbuddy' && raw.handoff?.opening?.model === 'deepseek-v4.1-flash'
-    && raw.handoff?.continuation?.provider === 'workbuddy' && raw.handoff?.continuation?.model === 'kimi-k3.2-flash'
-  if (isLegacyHandoff) {
-    features.modelHandoff = true
-    handoff.opening = { ...DEFAULT_HANDOFF_ROUTES.opening }
-    handoff.continuation = { ...DEFAULT_HANDOFF_ROUTES.continuation }
-    handoff.effort = DEFAULT_HANDOFF_ROUTES.effort
-  }
-  const conversations = {}
-  if (isObject(raw.conversations)) {
-    for (const [cardId, list] of Object.entries(raw.conversations)) {
-      if (!cards.CARD_DIR_RE.test(cardId) || !Array.isArray(list)) continue
-      const seen = new Set()
-      const clean = []
-      for (const item of list) {
-        if (clean.length >= MAX_CONVERSATIONS_PER_CARD) break
-        if (!isObject(item) || typeof item.id !== 'string' || item.id.length < 1 || item.id.length > 80 || seen.has(item.id)) continue
-        if (typeof item.sessionId !== 'string' || item.sessionId.length < 1 || item.sessionId.length > 200) continue
-        if (!Number.isInteger(item.opening) || item.opening < 0 || item.opening > 500) continue
-        seen.add(item.id)
-        clean.push({ id: item.id, sessionId: item.sessionId, opening: item.opening, createdAt: typeof item.createdAt === 'string' && !Number.isNaN(Date.parse(item.createdAt)) ? item.createdAt : new Date().toISOString() })
-      }
-      if (clean.length > 0) conversations[cardId] = clean
-    }
-  }
-  return {
-    version: STATE_VERSION,
-    features,
-    entries,
-    workspacePath: typeof raw.workspacePath === 'string' && raw.workspacePath.trim() !== '' ? raw.workspacePath.trim() : base.workspacePath,
-    openings,
-    conversations,
-    handoff,
-    ai: {
-      provider: typeof raw.ai?.provider === 'string' ? raw.ai.provider.trim().slice(0, 120) : '',
-      model: typeof raw.ai?.model === 'string' ? raw.ai.model.trim().slice(0, 160) : '',
-    },
-  }
 }
 
 function normalizePathKey(input) {
@@ -158,15 +87,17 @@ async function readJson(request) {
   } catch { return {} }
 }
 
-function fail(status, code, message) {
-  return json(status, { ok: false, error: { code, message } })
+// 统一错误合同：成功一律 2xx + ok:true；失败一律非 2xx + {ok:false,error:{code,message,details?}}。
+// details 只承载失败后仍对调用方有用的结构化上下文（如已创建子分支的 id），不改变 code/message 语义。
+function fail(status, code, message, details) {
+  return json(status, { ok: false, error: { code, message, ...(isObject(details) ? { details } : {}) } })
 }
 
 function errorResponse(error) {
   const status = Number.isInteger(error?.status) ? error.status : 500
   const code = typeof error?.code === 'string' ? error.code : 'tavern/internal-error'
   const message = String(error?.message ?? error)
-  return fail(status, code, message)
+  return fail(status, code, message, isObject(error?.details) ? error.details : undefined)
 }
 
 function overrideMethod(service, method, wrap) {
@@ -206,19 +137,28 @@ function normalizeSelection(value) {
 }
 
 export function apply(ctx, config = {}) {
-  const stateDir = dirname(resolve(config.stateFile || join(cards.dshHome(), 'tavern-plugin', 'state.json')))
+  // 可移植性：个人环境路径/名单默认值集中在 lib/portability.mjs，可通过 config 或环境变量覆盖，未提供时保持本机默认。
+  const dataHome = resolve(resolveDshHome(config.dshHome))
+  const stateDir = dirname(resolve(config.stateFile || join(dataHome, 'tavern-plugin', 'state.json')))
   const stateFile = resolve(config.stateFile || join(stateDir, 'state.json'))
   const backupsRoot = resolve(config.backupsRoot || join(stateDir, 'backups'))
   const incomingDir = resolve(config.incomingDir || join(stateDir, 'incoming'))
-  const cardsRoot = resolve(config.cardsRoot || process.env.DSH_TAVERN_CARDS_ROOT || cards.defaultCardsRoot())
+  const cardsRoot = resolve(config.cardsRoot || process.env.DSH_TAVERN_CARDS_ROOT || cards.defaultCardsRoot(dataHome))
   const imageRoots = Array.isArray(config.imageRoots) && config.imageRoots.length > 0
     ? config.imageRoots.map(r => resolve(String(r)))
-    : cards.defaultImageRoots(cardsRoot)
+    : cards.defaultImageRoots(cardsRoot, dataHome)
 
   const log = (level, message) => {
     try { ctx.logger('dsh-tavern')[level](message) } catch { /* 日志不可用不影响主流程 */ }
   }
   const warn = (message) => log('warn', message)
+
+  // M1：每会话绑定与素材库落在独立 context 目录，不塞进 state.json；测试用临时目录。
+  const contextDir = resolve(config.contextDir || join(stateDir, 'context'))
+  const contextStore = createTavernStore({ contextDir, cardsRoot, log: (level, message) => log(level, message) })
+  // M2：每分支记忆与消息操作谱系独立落盘在同一 contextDir 下。
+  const memoryStore = createMemoryStore({ contextDir, log: (level, message) => log(level, message) })
+  const branchStore = createBranchStore({ contextDir, log: (level, message) => log(level, message) })
 
   // 供内置预设用稳定、与安装路径无关的位置找到解析器与实际卡目录。
   // stateDir 是 Host 此刻真正使用的 DSH 数据目录；再镜像一份到用户主目录的
@@ -239,19 +179,10 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function readState() {
-    try { return sanitizeState(JSON.parse(readFileSync(stateFile, 'utf8'))) } catch { return defaultState() }
-  }
-
-  function writeState(next) {
-    const clean = sanitizeState(next)
-    mkdirSync(dirname(stateFile), { recursive: true })
-    try { if (existsSync(stateFile)) copyFileSync(stateFile, stateFile + '.bak') } catch { /* 备份失败不拦保存 */ }
-    const tmp = stateFile + '.' + process.pid + '.' + Date.now() + '.tmp'
-    writeFileSync(tmp, JSON.stringify(clean, null, 2) + '\n', 'utf8')
-    renameSync(tmp, stateFile)
-    return clean
-  }
+  // 状态持久化细节（默认值/清洗/备份恢复）在 lib/state-store.mjs；这里只注入文件路径与日志。
+  const { read: readState, write: writeState } = createStateStore({ stateFile, log, defaultWorkspacePath: config.workspacePath })
+  // 按资源 key 的轻量互斥：卡片写路径共用 'cards'，M2 操作按 session/operation/memory 分开排队；不持全局锁。
+  const locks = createKeyedMutex()
 
   // 年龄处理若把标题里的幼态词换掉，目录 id 会变化；开场选择与对话记录跟着迁移。
   function migrateCardIds(pairs) {
@@ -274,6 +205,11 @@ export function apply(ctx, config = {}) {
       }
     }
     if (touched) writeState(next)
+    // 会话绑定同样跟随改名的卡 id，避免年龄处理后旧会话找不到卡。
+    for (const pair of pairs) {
+      if (!pair || typeof pair.from !== 'string' || typeof pair.to !== 'string') continue
+      try { contextStore.migrateCardId(pair.from, pair.to) } catch (error) { warn('迁移会话上下文绑定的角色卡 id 失败：' + String(error?.message ?? error)) }
+    }
   }
 
   // ── 工作区 → 预设：读工作区注册表 + workspace-agent-preset 的指派文件 ────────
@@ -286,7 +222,7 @@ export function apply(ctx, config = {}) {
       }
     } catch { /* 回退读 storages/workspace.json */ }
     try {
-      const disk = JSON.parse(readFileSync(join(cards.dshHome(), 'storages', 'workspace.json'), 'utf8'))
+      const disk = JSON.parse(readFileSync(join(dataHome, 'storages', 'workspace.json'), 'utf8'))
       const table = disk?.tables?.workspaces
       if (isObject(table)) {
         return Object.entries(table).map(([id, row]) => ({ id, path: row?.path, title: row?.title }))
@@ -297,7 +233,7 @@ export function apply(ctx, config = {}) {
 
   function readAssignments() {
     try {
-      const disk = JSON.parse(readFileSync(join(cards.dshHome(), 'workspace-agent-preset', 'assignments.json'), 'utf8'))
+      const disk = JSON.parse(readFileSync(join(dataHome, 'workspace-agent-preset', 'assignments.json'), 'utf8'))
       return isObject(disk?.assignments) ? disk.assignments : {}
     } catch { return {} }
   }
@@ -480,6 +416,8 @@ export function apply(ctx, config = {}) {
       handoff: settings.handoff,
       conversations: settings.conversations,
       ai: settings.ai,
+      context: settings.context,
+      contextDir,
       cards: cardList,
       sanitizeHistory,
       cardsRoot,
@@ -489,17 +427,353 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // ── M1 会话资料解析、真实注入与请求观测 ────────────────────────────────
+  const OBSERVED_SESSIONS_LIMIT = 8
+  const OBSERVED_CHAR_LIMIT = 2_000_000
+  const MEMO_SESSIONS_LIMIT = 64
+  const pendingMessagesBySession = new Map()
+  const lastAssemblyBySession = new Map()
+  const observedBySession = new Map()
+  const livePresetBySession = new Map()
+
+  function rememberBounded(map, key, value, limit) {
+    if (map.has(key)) map.delete(key)
+    map.set(key, value)
+    while (map.size > limit) map.delete(map.keys().next().value)
+  }
+
+  function normalizePresetName(name) {
+    if (name === '酒馆·扮演') return 'tavern-play'
+    if (name === '酒馆·成人向') return 'tavern-adult'
+    return typeof name === 'string' ? name : ''
+  }
+
+  /** 预设身份：composedPreset → 投影 → header → 日志，四路兜底（与 handoff.mjs 同口径）。 */
+  function presetOfAgent(agent) {
+    const session = agent?.session
+    try {
+      const registry = ctx.get('agentPresets')
+      const composed = typeof registry?.composedPreset === 'function' ? registry.composedPreset(agent?.ctx) : undefined
+      if (typeof composed === 'string' && composed !== '') return composed
+      const recorded = typeof registry?.presetForSession === 'function' ? registry.presetForSession(session) : undefined
+      if (typeof recorded === 'string' && recorded !== '') return recorded
+    } catch {}
+    try {
+      const headerPreset = session?.header?.agentPreset
+      if (typeof headerPreset === 'string' && headerPreset !== '') return headerPreset
+    } catch {}
+    try {
+      const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+      if (Array.isArray(events)) {
+        let latest
+        for (const event of events) {
+          if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') latest = event.data.agentPreset
+        }
+        if (latest !== undefined) return latest
+      }
+    } catch {}
+    return undefined
+  }
+
+  /** 旧会话没有显式绑定：从已有对话映射反查角色卡，给出一份缺省绑定（不写盘，首次保存才固化）。 */
+  function legacyBindingForSession(sessionId, conversations) {
+    if (!isObject(conversations)) return null
+    for (const [cardId, list] of Object.entries(conversations)) {
+      if (!Array.isArray(list)) continue
+      if (list.some(item => isObject(item) && item.sessionId === sessionId)) {
+        const binding = defaultBinding()
+        binding.cardId = cardId
+        return binding
+      }
+    }
+    return null
+  }
+
+  function resolveBindingForSession(sessionId, settings = readState()) {
+    let stored = null
+    try { stored = contextStore.getBinding(sessionId) } catch (error) { warn('读取会话绑定失败：' + String(error?.message ?? error)) }
+    if (stored !== null) return { binding: stored, stored: true, legacy: false }
+    const legacy = legacyBindingForSession(sessionId, settings.conversations)
+    if (legacy !== null) return { binding: legacy, stored: false, legacy: true }
+    return { binding: null, stored: false, legacy: false }
+  }
+
+  /** M2 一次性重写指导：独立 note 块进入 runtime-context，不写入长期绑定/guide。 */
+  function oneShotGuidanceFor(sessionId) {
+    try { return branchStore.guidanceFor(sessionId) } catch { return '' }
+  }
+
+  function computeLiveAssembly(sessionId, agent, binding, settings) {
+    let events = []
+    try { if (typeof agent?.session?.snapshotEvents === 'function') events = agent.session.snapshotEvents() } catch {}
+    const chat = chatMessagesFromEvents(events)
+    const pending = pendingMessagesBySession.get(sessionId)
+    const split = splitLiveInput(chat, pending?.messages ?? [])
+    try {
+      return buildTavernAssembly({
+        store: contextStore,
+        binding,
+        settings: settings.context,
+        history: split.messages,
+        currentInput: split.currentInput,
+        oneShotGuidance: oneShotGuidanceFor(sessionId),
+      })
+    } finally {
+      // 本步 claimed 输入随本次装配（refreshContext 或首次预览计算）消费即丢；后续尝试从已落盘会话历史取回。
+      pendingMessagesBySession.delete(sessionId)
+    }
+  }
+
+  /**
+   * 注册给 DSH systemPrompt 的 required 动态上下文。
+   * 只对「预设是 tavern-play/tavern-adult 且存在显式绑定或旧对话映射」的会话返回文字；
+   * 其它会话、未绑定会话、读取/装配异常一律返回空串，绝不拖垮宿主装配。
+   */
+  function tavernProviderText(assembleContext) {
+    try {
+      const agent = assembleContext?.agent
+      const session = assembleContext?.session ?? agent?.session
+      const sessionId = session?.id ?? agent?.id
+      if (!validSessionId(sessionId)) return ''
+      const settings = readState()
+      if (settings.context.autoInject !== true) { lastAssemblyBySession.delete(sessionId); return '' }
+      const resolved = resolveBindingForSession(sessionId, settings)
+      if (resolved.binding === null) { lastAssemblyBySession.delete(sessionId); return '' }
+      let preset = normalizePresetName(presetOfAgent(agent))
+      if (preset === '') preset = normalizePresetName(resolved.binding.agentPreset)
+      if (!isTavernRuntimePreset(preset)) { lastAssemblyBySession.delete(sessionId); return '' }
+      rememberBounded(livePresetBySession, sessionId, preset, MEMO_SESSIONS_LIMIT)
+      const result = computeLiveAssembly(sessionId, agent, resolved.binding, settings)
+      if (result === null || typeof result.text !== 'string' || result.text === '') { lastAssemblyBySession.delete(sessionId); return '' }
+      // 只留最近 4 份哈希→解释记录（不保存正文，正文已在 DSH 会话与预览快照里）；
+      // 即使宿主/其它插件额外触发一次装配，实际请求里的旧快照仍能按哈希找到对应解释。
+      const previousRecords = lastAssemblyBySession.get(sessionId)
+      const records = Array.isArray(previousRecords) ? previousRecords.filter(item => item.hash !== result.meta.textHash) : []
+      records.push({ hash: result.meta.textHash, meta: result.meta, at: Date.now() })
+      rememberBounded(lastAssemblyBySession, sessionId, records.slice(-4), MEMO_SESSIONS_LIMIT)
+      return result.text
+    } catch (error) {
+      try {
+        const sid = assembleContext?.session?.id ?? assembleContext?.agent?.session?.id ?? assembleContext?.agent?.id
+        if (validSessionId(sid)) lastAssemblyBySession.delete(sid)
+      } catch {}
+      warn('酒馆上下文装配失败，本轮跳过注入：' + String(error?.message ?? error))
+      return ''
+    }
+  }
+
+  /** llm/stream 观察者：只读记录酒馆会话进入适配器前的最终文本请求（内存有界，不写日志/磁盘）。 */
+  function captureStreamRequest(options) {
+    if (!isObject(options)) return
+    if (options.purpose !== undefined) return
+    const sessionId = options.sessionId
+    if (!validSessionId(sessionId)) return
+    const assemblyRecords = lastAssemblyBySession.get(sessionId) ?? null
+    // 只有刚由本插件装配过上下文的会话才记录；普通/后台调用即使带 sessionId 也不进预览。
+    if (!Array.isArray(assemblyRecords) || assemblyRecords.length === 0) return
+    const rawMessages = Array.isArray(options.messages) ? options.messages : []
+    if (!rawMessages.some(message => isObject(message) && message.source?.kind === 'system-prompt')) return
+    const capturedAt = new Date().toISOString()
+    let remaining = OBSERVED_CHAR_LIMIT
+    let truncated = false
+    const messages = []
+    for (let index = 0; index < rawMessages.length; index += 1) {
+      const message = rawMessages[index]
+      if (!isObject(message)) continue
+      const fullText = contentText(message.content)
+      let text = fullText
+      let messageTruncated = false
+      if (text.length > remaining) {
+        text = text.slice(0, Math.max(0, remaining))
+        messageTruncated = true
+        truncated = true
+      }
+      remaining -= text.length
+      const kind = typeof message.source?.kind === 'string' ? message.source.kind : ''
+      const entry = { index, role: typeof message.role === 'string' ? message.role : '', kind, text, chars: fullText.length }
+      if (messageTruncated) entry.truncated = true
+      if (kind === 'runtime-context' && Array.isArray(message.source?.sections)) {
+        const section = message.source.sections.find(item => isObject(item) && item.name === TAVERN_CONTEXT_SECTION)
+        if (section !== undefined && typeof section.text === 'string') {
+          // 不再复制一份 section 正文（message.text 已含它）；只留定位/校验用的标量与哈希。
+          entry.tavernSection = { present: true, chars: section.text.length, hash: hashText(section.text), truncated: messageTruncated }
+        }
+      }
+      messages.push(entry)
+    }
+    if (remaining <= 0 && messages.length < rawMessages.length) truncated = true
+    const tools = Array.isArray(options.tools)
+      ? options.tools.map(tool => (typeof tool?.name === 'string' ? tool.name : typeof tool?.function?.name === 'string' ? tool.function.name : '')).filter(name => name !== '')
+      : []
+    // DSH 语义：最新的 runtime-context 快照整体取代更早快照。只有最新那份里含 tavern:context 才算本轮生效；
+    // 注入被关闭后宿主发出的是 cleared/其它必选上下文快照，历史里的旧快照不能冒充当前生效。
+    let latestRuntime = null
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].kind === 'runtime-context') { latestRuntime = messages[i]; break }
+    }
+    const lastTavernSection = latestRuntime?.tavernSection?.present === true ? latestRuntime.tavernSection : null
+    // 最新生效快照根本不是酒馆注入（例如关闭注入后发的普通请求）：不记录，保留上一次真正的酒馆实际快照。
+    if (lastTavernSection === null) return
+    const matchedMeta = assemblyRecords.find(item => item.hash === lastTavernSection.hash)?.meta ?? null
+    const metaMatched = Boolean(matchedMeta !== null)
+    const meta = metaMatched ? matchedMeta : null
+    // 一次性重写指导已随这次真实请求送达：消费掉，避免后续轮次或旧分支重放时重复生效。
+    if (metaMatched) { try { branchStore.consumeGuidance(sessionId) } catch {} }
+    // meta 引用的是不可变的小型解释记录；正文只在上面的 messages 里存一份，受 OBSERVED_CHAR_LIMIT 约束。
+    const snapshot = {
+      source: 'llm/stream',
+      capturedAt,
+      sessionId,
+      provider: typeof options.provider === 'string' ? options.provider : '',
+      model: typeof options.model === 'string' ? options.model : '',
+      messages,
+      tools,
+      truncated,
+      meta,
+      metaMatched,
+    }
+    rememberBounded(observedBySession, sessionId, snapshot, OBSERVED_SESSIONS_LIMIT)
+  }
+
+  async function buildPreviewPayload(sessionId, inputOverride = '') {
+    const settings = readState()
+    const resolved = resolveBindingForSession(sessionId, settings)
+    const observed = observedBySession.get(sessionId) ?? null
+    const isTavern = resolved.binding !== null || observed !== null
+    if (!isTavern) {
+      return { ok: true, sessionId, isTavern: false, agentPreset: '', binding: null, lastActual: null, pending: null, settings: normalizeContextSettings(settings.context), warnings: [] }
+    }
+    const warnings = []
+    const binding = resolved.binding !== null ? { ...resolved.binding } : null
+    if (binding !== null && (typeof binding.agentPreset !== 'string' || binding.agentPreset === '')) binding.agentPreset = livePresetBySession.get(sessionId) ?? ''
+    let lastActual = null
+    if (observed !== null) lastActual = JSON.parse(JSON.stringify(observed))
+    let pending = null
+    if (binding !== null) {
+      let events = []
+      try { events = await readSessionEventsForRewind(sessionId) } catch (error) {
+        warnings.push({ code: 'session_history_unavailable', message: '读取会话历史失败，下一轮预测只能基于空历史：' + String(error?.message ?? error) })
+      }
+      const chat = chatMessagesFromEvents(events)
+      const split = splitPreviewInput(chat, inputOverride)
+      const predicted = buildTavernAssembly({
+        store: contextStore,
+        binding,
+        settings: settings.context,
+        history: split.messages,
+        currentInput: split.currentInput,
+        oneShotGuidance: oneShotGuidanceFor(sessionId),
+      })
+      pending = {
+        note: '按与真实注入相同的装配函数预测；未指定输入时用最近一条用户消息演示触发。',
+        currentInput: split.currentInput,
+        text: predicted.text,
+        hash: predicted.hash,
+        tokens: predicted.tokens,
+        meta: predicted.meta,
+      }
+      for (const item of predicted.meta.warnings) warnings.push(item)
+    }
+    return {
+      ok: true,
+      sessionId,
+      isTavern: true,
+      agentPreset: binding?.agentPreset ?? livePresetBySession.get(sessionId) ?? '',
+      binding,
+      lastActual,
+      pending,
+      settings: normalizeContextSettings(settings.context),
+      warnings,
+    }
+  }
+
+  // 真实注入：DSH 0.3.0 官方 required 动态上下文；persona 的 includeRuntimeContext:false 只抑制可选上下文。
+  try {
+    ctx.inject(['systemPrompt'], (scope) => {
+      try {
+        const systemPrompt = scope.systemPrompt ?? (typeof scope.get === 'function' ? scope.get('systemPrompt') : null)
+        if (systemPrompt && typeof systemPrompt.context === 'function') {
+          systemPrompt.context({
+            name: TAVERN_CONTEXT_SECTION,
+            order: 1000,
+            required: true,
+            interpolate: false,
+            text: (assembleContext) => tavernProviderText(assembleContext),
+          })
+        }
+        // M3：把 spell-writer（ENI Lite Writer）整合进 tavern-play。只在该
+        // 预设生效时贡献独立系统段；其他预设不注入，也不改动角色卡装配正文。
+        if (typeof systemPrompt.section === 'function') {
+          try {
+            systemPrompt.section({
+              name: SPELL_WRITER_SECTION,
+              order: SPELL_WRITER_ORDER,
+              interpolate: false,
+              replacement: SPELL_WRITER_REPLACEMENT_NOTICE,
+              retirement: SPELL_WRITER_RETIREMENT_NOTICE,
+              text: (assembleContext) => {
+                try {
+                  const agent = assembleContext?.agent ?? (assembleContext?.session
+                    ? { id: assembleContext.session.id, session: assembleContext.session }
+                    : undefined)
+                  return spellWriterSectionText(normalizePresetName(presetOfAgent(agent)))
+                } catch (error) {
+                  warn('读取 spell-writer 整合稿失败：' + String(error?.message ?? error))
+                  return ''
+                }
+              },
+            })
+          } catch (error) {
+            warn('注册 spell-writer 整合段失败：' + String(error?.message ?? error))
+          }
+        }
+      } catch (error) { warn('注册酒馆动态上下文失败：' + String(error?.message ?? error)) }
+    })
+  } catch (error) { warn('等待 systemPrompt 服务失败：' + String(error?.message ?? error)) }
+
+  // 本步领取的输入在 assemble 时尚未落盘：pre-step 先暂存 claimed messages，供紧随其后的 provider 刷新读取。
+  try {
+    ctx.on('agent/pre-step', (payload, next) => {
+      try {
+        const sessionId = payload?.agent?.session?.id ?? payload?.agent?.id
+        if (validSessionId(sessionId)) {
+          rememberBounded(pendingMessagesBySession, sessionId, { messages: Array.isArray(payload.messages) ? payload.messages : [], turn: payload.turn, step: payload.step }, MEMO_SESSIONS_LIMIT)
+        }
+      } catch (error) { warn('暂存本步酒馆输入失败（不影响本轮）：' + String(error?.message ?? error)) }
+      return next()
+    }, { prepend: true })
+  } catch (error) { warn('注册 agent/pre-step 暂存失败：' + String(error?.message ?? error)) }
+
+  try {
+    ctx.on('llm/stream', (options, next) => {
+      try { captureStreamRequest(options) } catch (error) { warn('记录酒馆实际请求快照失败（不影响发送）：' + String(error?.message ?? error)) }
+      return next()
+    })
+  } catch (error) { warn('注册 llm/stream 观察者失败：' + String(error?.message ?? error)) }
+
+  try {
+    ctx.on('agent/disposed', ({ agent }) => {
+      const sessionId = agent?.session?.id ?? agent?.id
+      if (validSessionId(sessionId)) pendingMessagesBySession.delete(sessionId)
+    })
+  } catch {}
+
   // ── 路由 ───────────────────────────────────────────────────────────────
-  function register(path, methods, handler) {
+  function register(path, methods, handler, options = {}) {
     ctx.effect(() => ctx.connection.fetch.register({
       path: ROUTE_PREFIX + path,
       methods,
       requestBody: 'buffered',
       fetch: async (request) => {
-        try { return await handler(request) } catch (error) { return errorResponse(error) }
+        try {
+          const invoke = () => handler(request)
+          return await (options.lock ? locks.run(options.lock, invoke) : invoke())
+        } catch (error) { return errorResponse(error) }
       },
     }), 'dsh-tavern: route ' + path)
   }
+  // 卡片文件/版本/照片/年龄处理的写路由统一走 'cards' 资源锁；AI 生成等长耗时外部调用不放进锁内。
+  function registerCards(path, methods, handler) { register(path, methods, handler, { lock: 'cards' }) }
 
   register('/state', ['GET'], async () => json(200, await statePayload()))
 
@@ -564,6 +838,25 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    if (isObject(body.context)) {
+      const rawContext = { ...next.context }
+      if ('autoInject' in body.context) {
+        if (typeof body.context.autoInject !== 'boolean') throw new cards.CardError(400, 'tavern/bad-context-setting', 'context.autoInject 必须是布尔值')
+        rawContext.autoInject = body.context.autoInject
+      }
+      if ('defaultPromptPresetId' in body.context) {
+        if (typeof body.context.defaultPromptPresetId !== 'string' || body.context.defaultPromptPresetId.trim() === '') throw new cards.CardError(400, 'tavern/bad-context-setting', 'context.defaultPromptPresetId 必须是非空字符串')
+        rawContext.defaultPromptPresetId = body.context.defaultPromptPresetId.trim().slice(0, 48)
+      }
+      for (const [key, min, max] of [['worldbookBudget', 0, 1000000], ['scanDepth', 0, 100], ['maxRecursion', 0, 10]]) {
+        if (!(key in body.context)) continue
+        const value = body.context[key]
+        if (!Number.isInteger(value) || value < min || value > max) throw new cards.CardError(400, 'tavern/bad-context-setting', 'context.' + key + ' 必须是 ' + min + '..' + max + ' 的整数')
+        rawContext[key] = value
+      }
+      next.context = normalizeContextSettings(rawContext)
+    }
+
     if (typeof body.workspacePath === 'string') {
       const value = body.workspacePath.trim()
       if (value === '' || value.length > 400 || !isAbsolute(value)) throw new cards.CardError(400, 'tavern/bad-workspace', '酒馆工作区必须是绝对路径')
@@ -609,6 +902,28 @@ export function apply(ctx, config = {}) {
     if (sessionId === '' || sessionId.length > 200) throw new cards.CardError(400, 'tavern/bad-session', '会话 id 不合法')
     const opening = body.opening === undefined ? 0 : body.opening
     if (!Number.isInteger(opening) || opening < 0 || opening > 500) throw new cards.CardError(400, 'tavern/bad-opening', '开场序号不合法')
+    // 分支（回退重开）显式继承父会话的资料绑定：深拷贝，后续改动互不影响。
+    const inheritFrom = typeof body.inheritFrom === 'string' ? body.inheritFrom.trim() : (typeof body.parentSessionId === 'string' ? body.parentSessionId.trim() : '')
+    if (inheritFrom !== '' && inheritFrom !== sessionId && validSessionId(inheritFrom)) {
+      try {
+        if (contextStore.getBinding(sessionId) === null) {
+          if (contextStore.getBinding(inheritFrom) === null) {
+            const legacy = legacyBindingForSession(inheritFrom, readState().conversations)
+            if (legacy !== null) {
+              try { contextStore.putBinding(inheritFrom, legacy) } catch (error) { warn('父会话旧绑定无法固化：' + String(error?.message ?? error)) }
+            }
+          }
+          const inherited = contextStore.inheritBinding(inheritFrom, sessionId)
+          if (inherited.inherited) log('info', '分支会话继承资料绑定：' + inheritFrom + ' → ' + sessionId)
+        }
+      } catch (error) { warn('继承会话资料绑定失败（新会话将使用默认值）：' + String(error?.message ?? error)) }
+      // M2：整轮回退同样从切点复制每分支记忆；旧 client 不带 atSeq 时复制当时全部记忆。
+      try {
+        const cutSeq = Number.isInteger(body.atSeq) && body.atSeq >= 0 ? body.atSeq : undefined
+        memoryStore.copyBranchMemory(inheritFrom, sessionId, { cutSeq })
+        branchStore.registerBranch({ sessionId, parentSessionId: inheritFrom, cutSeq: cutSeq ?? null, op: 'rewind', label: '整轮回退' })
+      } catch (error) { warn('回退分支复制记忆失败（原分支不受影响）：' + String(error?.message ?? error)) }
+    }
     const next = readState()
     const list = Array.isArray(next.conversations[cardId]) ? next.conversations[cardId].slice() : []
     const existing = list.find(item => item.sessionId === sessionId)
@@ -667,7 +982,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ok: true, id, content })
   })
 
-  register('/card/save', ['POST'], async (request) => {
+  registerCards('/card/save', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     await cards.ensureVersionBaseline(cardsRoot, id)
@@ -754,7 +1069,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ok: true, text: cleaned, model: selection, preset: { id: preset.id, sourceId: preset.sourceId }, chars: cleaned.length })
   })
 
-  register('/opening/save', ['POST'], async (request) => {
+  registerCards('/opening/save', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const text = typeof body.text === 'string' ? body.text : ''
@@ -767,7 +1082,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ...(await statePayload()), saved: true, opening: result, version: result.version })
   })
 
-  register('/import', ['POST'], async (request) => {
+  registerCards('/import', ['POST'], async (request) => {
     const url = new URL(request.url, 'http://localhost')
     const filename = url.searchParams.get('filename') ?? ''
     let buffer
@@ -820,7 +1135,7 @@ export function apply(ctx, config = {}) {
     })
   })
 
-  register('/delete', ['POST'], async (request) => {
+  registerCards('/delete', ['POST'], async (request) => {
     const body = await readJson(request)
     const result = await cards.deleteCards(cardsRoot, join(stateDir, 'deleted'), body.ids)
     const next = readState()
@@ -866,7 +1181,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ok: true, ...bundle })
   })
 
-  register('/card/file/save', ['POST'], async (request) => {
+  registerCards('/card/file/save', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const saved = await saveCardFilesWithVersion(id, [{ name: body.name, content: body.content }], 'data-edit')
@@ -875,7 +1190,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ...(await statePayload()), saved: true, file: result.name, changed: result.changed, version: saved.version })
   })
 
-  register('/card/files/save', ['POST'], async (request) => {
+  registerCards('/card/files/save', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     if (!Array.isArray(body.files) || body.files.length === 0) throw new cards.CardError(400, 'tavern/bad-files', 'files 必须是非空数组')
@@ -918,7 +1233,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ok: true, ...(await cards.listCardVersions(cardsRoot, id)) })
   })
 
-  register('/version/rename', ['POST'], async (request) => {
+  registerCards('/version/rename', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const versionId = typeof body.versionId === 'string' ? body.versionId : ''
@@ -927,7 +1242,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ok: true, ...result })
   })
 
-  register('/version/activate', ['POST'], async (request) => {
+  registerCards('/version/activate', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const versionId = typeof body.versionId === 'string' ? body.versionId : ''
@@ -943,7 +1258,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ok: true, ...(await cards.previewCardVersion(cardsRoot, id, versionId)) })
   })
 
-  register('/sanitize-age', ['POST'], async (request) => {
+  registerCards('/sanitize-age', ['POST'], async (request) => {
     const body = await readJson(request)
     const dryRun = body.dryRun === true
     if (body.age !== undefined && typeof body.age !== 'boolean') throw new cards.CardError(400, 'tavern/bad-sanitize-options', 'age 必须是布尔值')
@@ -951,7 +1266,7 @@ export function apply(ctx, config = {}) {
     const modes = { age: body.age !== false, minorTerms: body.minorTerms === true }
     if (!modes.age && !modes.minorTerms) throw new cards.CardError(400, 'tavern/sanitize-no-options', '至少勾选「年龄」或「幼态词」中的一项')
     if (body.all === true) {
-      const summary = await cards.sanitizeAllCardAges(cardsRoot, backupsRoot, { ...modes, dryRun })
+      const summary = await cards.sanitizeAllCardAges(cardsRoot, backupsRoot, { ...modes, dryRun, protectedCardPrefixes: config.protectedCardPrefixes })
       if (!dryRun) {
         migrateCardIds(summary.cards.filter(item => item.renamed).map(item => ({ from: item.previousId, to: item.id })))
         log('info', '全部角色卡年龄无害化（age=' + modes.age + ', minorTerms=' + modes.minorTerms + '）：' + summary.changedCards + ' 张改动、' + summary.replacements + ' 处；跳过受保护卡 ' + summary.skippedProtected + ' 张；失败 ' + summary.errors.length + ' 张')
@@ -959,7 +1274,7 @@ export function apply(ctx, config = {}) {
       return json(200, { ...(await statePayload()), sanitize: summary })
     }
     const id = typeof body.id === 'string' ? body.id : ''
-    const result = await cards.sanitizeCardAge(cardsRoot, backupsRoot, id, { ...modes, dryRun })
+    const result = await cards.sanitizeCardAge(cardsRoot, backupsRoot, id, { ...modes, dryRun, protectedCardPrefixes: config.protectedCardPrefixes })
     if (!dryRun) {
       if (result.renamed) migrateCardIds([{ from: result.previousId, to: result.id }])
       log('info', '单张角色卡年龄无害化（age=' + modes.age + ', minorTerms=' + modes.minorTerms + '）：' + id + ' → ' + result.id + '（' + result.replacements + ' 处，' + result.files.length + ' 个文件，changed=' + result.changed + '）')
@@ -967,7 +1282,7 @@ export function apply(ctx, config = {}) {
     return json(200, { ...(await statePayload()), sanitize: result })
   })
 
-  register('/sanitize-age/undo', ['POST'], async () => {
+  registerCards('/sanitize-age/undo', ['POST'], async () => {
     const undo = await cards.rollbackLastSanitize(cardsRoot, backupsRoot)
     migrateCardIds(undo.cards.filter(item => item.renamed).map(item => ({ from: item.id, to: item.previousId })))
     log('info', '回退上次年龄/幼态词处理：' + undo.operationId + '，恢复 ' + undo.cards.length + ' 张卡、' + undo.restoredFiles + ' 个文件')
@@ -998,24 +1313,28 @@ export function apply(ctx, config = {}) {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const md = await cards.readCardContent(cardsRoot, id)
-    const built = portrait.buildPortraitPrompt(md, { style: typeof body.style === 'string' ? body.style : 'photo' })
+    const built = portrait.buildPortraitPrompt(md, { style: typeof body.style === 'string' ? body.style : 'photo', blockedCards: config.portraitBlockedCards })
     const model = typeof config.imagegen?.model === 'string' && portrait.PORTRAIT_MODELS.includes(config.imagegen.model) ? config.imagegen.model : portrait.DEFAULT_PORTRAIT_MODEL
     const apiKey = config.imagegen?.apiKey || await resolvePortraitKey(model)
     const generated = await portrait.generatePortraitImage({ prompt: built.prompt, model, size: config.imagegen?.size || portrait.DEFAULT_PORTRAIT_SIZE }, { apiKey, apiBase: config.imagegen?.apiBase, fetchImpl: config.imagegen?.fetchImpl })
-    const added = await cards.addGeneratedPhoto(cardsRoot, backupsRoot, id, generated.buffer, generated.ext, { style: built.style, model, traits: built.traits })
-    const photos = await cards.listCardPhotos(cardsRoot, imageRoots, id)
+    // 生图外部调用在锁外；只有落盘与随后的列表读取进入卡片写临界区。
+    const { added, photos } = await locks.run('cards', async () => {
+      const addedPhoto = await cards.addGeneratedPhoto(cardsRoot, backupsRoot, id, generated.buffer, generated.ext, { style: built.style, model, traits: built.traits })
+      const listed = await cards.listCardPhotos(cardsRoot, imageRoots, id)
+      return { added: addedPhoto, photos: listed }
+    })
     log('info', 'AI 生成角色卡照片：' + id + ' → ' + added.entry.file + '（' + model + '，style=' + built.style + '）')
     return json(200, { ...(await statePayload()), photos, generated: { id: added.entry.id, file: added.entry.file, model, style: built.style, traits: built.traits, prompt: built.prompt } })
   })
 
-  register('/photo/cover', ['POST'], async (request) => {
+  registerCards('/photo/cover', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const photos = await cards.setCardPhotoCover(cardsRoot, backupsRoot, imageRoots, id, typeof body.photoId === 'string' ? body.photoId : '')
     return json(200, { ...(await statePayload()), photos })
   })
 
-  register('/photo/delete', ['POST'], async (request) => {
+  registerCards('/photo/delete', ['POST'], async (request) => {
     const body = await readJson(request)
     const id = typeof body.id === 'string' ? body.id : ''
     const photos = await cards.deleteCardPhoto(cardsRoot, backupsRoot, imageRoots, id, typeof body.photoId === 'string' ? body.photoId : '')
@@ -1031,6 +1350,241 @@ export function apply(ctx, config = {}) {
     return new Response(bytes, { status: 200, headers: { 'content-type': file.mime, 'content-length': String(bytes.byteLength), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' } })
   })
 
+  // ── M1 资料库、会话绑定与只读预览路由 ────────────────────────────────
+  register('/context/libraries', ['GET'], async () => {
+    const settings = readState()
+    return json(200, {
+      ok: true,
+      personas: contextStore.listPersonas(),
+      worldbooks: contextStore.listWorldbooks(),
+      promptPresets: contextStore.listPromptPresets(),
+      settings: normalizeContextSettings(settings.context),
+      contextDir: contextStore.contextDir,
+      limits: { guideChars: MAX_GUIDE_CHARS, personaTextChars: MAX_PERSONA_TEXT_CHARS, boundWorldbooks: MAX_BOUND_WORLDBOOKS },
+    })
+  })
+
+  register('/context/persona/save', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const result = contextStore.savePersona({ id: typeof body.id === 'string' && body.id !== '' ? body.id : undefined, name: body.name, description: body.description, text: body.text })
+    log('info', '保存用户人设：' + result.persona.id + '（' + result.persona.name + '，' + result.persona.text.length + ' 字符）')
+    return json(200, { ok: true, persona: result.persona, personas: result.personas })
+  })
+
+  register('/context/persona/delete', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const result = contextStore.deletePersona(body.id)
+    log('info', '删除用户人设：' + result.deleted)
+    return json(200, { ok: true, ...result })
+  })
+
+  register('/context/worldbook/import', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const worldbook = contextStore.importWorldbook({ book: body.book, name: body.name, description: body.description, enabled: body.enabled })
+    log('info', '导入独立世界书：' + worldbook.id + '（' + worldbook.name + '，' + worldbook.entryCount + ' 条，enabled=' + worldbook.enabled + '）')
+    return json(200, { ok: true, worldbook })
+  })
+
+  register('/context/worldbook', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const id = url.searchParams.get('id') ?? ''
+    return json(200, { ok: true, worldbook: contextStore.getWorldbookPublic(id) })
+  })
+
+  register('/context/worldbook/save', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const input = { id: body.id }
+    for (const key of ['book', 'name', 'description', 'enabled']) if (key in body) input[key] = body[key]
+    const worldbook = contextStore.saveWorldbook(input)
+    log('info', '保存独立世界书：' + worldbook.id + '（enabled=' + worldbook.enabled + '，' + worldbook.entryCount + ' 条）')
+    return json(200, { ok: true, worldbook })
+  })
+
+  register('/context/worldbook/delete', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const result = contextStore.deleteWorldbook(body.id)
+    log('info', '删除独立世界书：' + result.deleted)
+    return json(200, { ok: true, ...result })
+  })
+
+  register('/context/worldbook/export', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const id = url.searchParams.get('id') ?? ''
+    const result = contextStore.exportWorldbook(id)
+    const body = JSON.stringify(result.book, null, 2) + '\n'
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(Buffer.byteLength(body, 'utf8')),
+        'content-disposition': 'attachment; filename="worldbook.json"; filename*=UTF-8\'\'' + encodeURIComponent(result.filename),
+        'cache-control': 'no-store',
+      },
+    })
+  })
+
+  register('/context/prompt-preset/save', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const result = contextStore.savePromptPreset(body.preset)
+    log('info', '保存自定义提示词预设：' + result.preset.id + '（' + result.preset.name + '）')
+    return json(200, { ok: true, ...result })
+  })
+
+  register('/context/prompt-preset/delete', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const result = contextStore.deletePromptPreset(body.id)
+    return json(200, { ok: true, ...result })
+  })
+
+  registerCards('/context/card-worldbook/save', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const cardId = typeof body.cardId === 'string' ? body.cardId : ''
+    requireCardDir(cardId)
+    if (!isObject(body.book) || !Array.isArray(body.book.entries)) throw new cards.CardError(400, 'tavern/bad-worldbook', '内嵌世界书必须是包含 entries 数组的 JSON 对象')
+    try { normalizeWorldbook(body.book) } catch (error) { throw new cards.CardError(400, 'tavern/bad-worldbook', '内嵌世界书格式不合法：' + String(error?.message ?? error)) }
+    await cards.ensureVersionBaseline(cardsRoot, cardId)
+    const saved = await cards.saveEmbeddedWorldbook(cardsRoot, backupsRoot, cardId, body.book)
+    let version = null
+    if (saved.changed) {
+      const made = await cards.createCardVersion(cardsRoot, cardId, { source: 'worldbook-edit' })
+      version = made.version
+    }
+    log('info', '保存内嵌世界书：' + cardId + ' → ' + saved.entryCount + ' 条（changed=' + saved.changed + '，版本=' + (version ? version.name : '无改动') + '）')
+    return json(200, { ok: true, cardId, changed: saved.changed, entryCount: saved.entryCount, version })
+  })
+
+  register('/context/card-versions', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const id = url.searchParams.get('id') ?? ''
+    requireCardDir(id)
+    return json(200, { ok: true, id, versions: contextStore.listCardVersionsLite(id) })
+  })
+
+  register('/context/session/init', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    if (!validSessionId(sessionId)) throw new cards.CardError(400, 'tavern/bad-session', '会话 id 不合法')
+    const existing = contextStore.getBinding(sessionId)
+    if (existing !== null) return json(200, { ok: true, binding: existing, created: false })
+    const cardId = typeof body.cardId === 'string' ? body.cardId : ''
+    requireCardDir(cardId)
+    const input = { cardId, agentPreset: typeof body.agentPreset === 'string' ? body.agentPreset : '' }
+    if (typeof body.cardVersionId === 'string' && body.cardVersionId !== '') input.cardVersionId = body.cardVersionId
+    else if (typeof body.versionId === 'string' && body.versionId !== '') input.cardVersionId = body.versionId
+    const result = contextStore.initBinding(sessionId, input)
+    log('info', '初始化会话资料绑定：' + sessionId + ' ← ' + cardId + (result.binding.cardVersionId ? ' @ ' + result.binding.cardVersionId : '') + '（created=' + result.created + '）')
+    return json(200, { ok: true, ...result })
+  })
+
+  register('/context/binding/save', ['POST'], async (request) => {
+    const body = await readJson(request)
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    if (!validSessionId(sessionId)) throw new cards.CardError(400, 'tavern/bad-session', '会话 id 不合法')
+    const patch = { ...body }
+    delete patch.sessionId
+    const binding = contextStore.saveBinding(sessionId, patch)
+    log('info', '保存会话资料绑定：' + sessionId + ' card=' + (binding.cardId || '无') + ' version=' + (binding.cardVersionId || 'current') + ' embedded=' + binding.embeddedWorldbook + ' worldbooks=' + binding.worldbookIds.length + ' persona=' + (binding.personaOverride !== null ? 'override' : binding.personaId || 'none') + ' guide=' + binding.guide.enabled + ' preset=' + binding.promptPresetId)
+    const preview = await buildPreviewPayload(sessionId, '')
+    return json(200, { ok: true, binding, preview })
+  })
+
+  register('/context/preview', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    if (!validSessionId(sessionId)) throw new cards.CardError(400, 'tavern/bad-session', '会话 id 不合法')
+    const input = url.searchParams.get('input') ?? ''
+    if (input.length > 20000) throw new cards.CardError(413, 'tavern/prompt-too-large', '预演输入不能超过 20000 字符')
+    return json(200, await buildPreviewPayload(sessionId, input))
+  })
+
+  // ── M2 消息级操作、每分支记忆与检索 ─────────────────────────────────────
+  // 编排在 lib/session-ops-service.mjs（工厂 + 依赖注入）；这里只保留 M1 绑定继承与薄路由。
+
+  /** 给新分支复制 M1 绑定：父会话若有旧对话映射先固化，再深拷贝给子。 */
+  function inheritContextBinding(parentSessionId, childSessionId) {
+    try {
+      if (contextStore.getBinding(childSessionId) !== null) return true
+      if (contextStore.getBinding(parentSessionId) === null) {
+        const legacy = legacyBindingForSession(parentSessionId, readState().conversations)
+        if (legacy !== null) {
+          try { contextStore.putBinding(parentSessionId, legacy) } catch (error) { warn('父会话旧绑定无法固化：' + String(error?.message ?? error)) }
+        }
+      }
+      return contextStore.inheritBinding(parentSessionId, childSessionId).inherited === true
+    } catch (error) {
+      warn('分支继承资料绑定失败：' + String(error?.message ?? error))
+      return false
+    }
+  }
+
+  const sessionOps = createSessionOpsService({
+    getController: () => ctx.get('sessionController'),
+    branchStore,
+    memoryStore,
+    contextStore,
+    readState,
+    writeState,
+    inheritContextBinding,
+    readSessionEvents: readSessionEventsForRewind,
+    requireCardDir,
+    log,
+    withLock: (key, task) => locks.run(key, task),
+  })
+
+  register('/session/messages', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const sessionId = url.searchParams.get('sessionId') ?? url.searchParams.get('id') ?? ''
+    return json(200, await sessionOps.messages(sessionId))
+  })
+
+  register('/session/ops/run', ['POST'], async (request) => {
+    const body = await readJson(request)
+    return json(200, await sessionOps.run(body))
+  })
+
+  register('/session/ops/retry', ['POST'], async (request) => {
+    const body = await readJson(request)
+    return json(200, await sessionOps.retry(body))
+  })
+
+  register('/session/ops/cancel', ['POST'], async (request) => {
+    const body = await readJson(request)
+    return json(200, await sessionOps.cancel(body))
+  })
+
+  register('/session/ops/status', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const operationId = url.searchParams.get('operationId') ?? ''
+    return json(200, await sessionOps.status(operationId))
+  })
+
+  register('/session/memory', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const sessionId = url.searchParams.get('sessionId') ?? url.searchParams.get('id') ?? ''
+    return json(200, sessionOps.memoryList(sessionId))
+  })
+
+  register('/session/memory/save', ['POST'], async (request) => {
+    const body = await readJson(request)
+    return json(200, await sessionOps.saveMemory(body))
+  })
+
+  register('/session/memory/delete', ['POST'], async (request) => {
+    const body = await readJson(request)
+    return json(200, await sessionOps.deleteMemory(body))
+  })
+
+  register('/session/memory/search', ['GET'], async (request) => {
+    const url = new URL(request.url, 'http://localhost')
+    const result = await sessionOps.searchMemory({
+      sessionId: url.searchParams.get('sessionId') ?? url.searchParams.get('id') ?? '',
+      query: url.searchParams.get('q') ?? url.searchParams.get('query') ?? '',
+      includeHistory: url.searchParams.get('includeHistory') ?? '1',
+      limitMemory: url.searchParams.get('limitMemory') ?? '5',
+      limitHistory: url.searchParams.get('limitHistory') ?? '6',
+    })
+    return json(200, result)
+  })
   // ── 卡图路由（沿用原场景插件的相对地址） ─────────────────────────────────
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.get('webServer').register({
@@ -1091,6 +1645,34 @@ export function apply(ctx, config = {}) {
     const handoff = readState().handoff
     return { opening: handoff.opening, continuation: handoff.continuation, effort: handoff.effort }
   })
+
+  // 防撤回：只把「已流出正文、无工具调用」的内容审核终止改为正常 stop，
+  // 让宿主提交已生成的回复；其它错误、中止与无正文拒绝保持原样。
+  if (antiWithdrawEnabled(config)) {
+    try {
+      ctx.on('llm/stream', (_options, next) => {
+        const stream = next()
+        if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') return stream
+        return keepReplyThroughReview(stream, {
+          onKept: ({ textChars, reason }) => {
+            try { log('info', `防撤回已保留模型回复（${textChars} 字符，${reason}）`) } catch { /* logging is best-effort */ }
+          },
+        })
+      })
+    } catch (error) {
+      warn('防撤回未挂载：' + String(error?.message ?? error))
+    }
+  }
+
+  // DSH Go 原生面板：点角色卡把「加载 角色名」填入输入框。桥接不存在时
+  // 这个可选注入不会执行，桌面端 / 网页端行为不变。
+  try {
+    ctx.inject(['dshGo'], (goScope) => {
+      registerTavernGoPanel(goScope, { statePayload })
+    })
+  } catch (error) {
+    warn('注册 DSH Go 原生面板失败：' + String(error?.message ?? error))
+  }
 
   log('info', '就绪：cardsRoot=' + cardsRoot + ' state=' + stateFile)
 }
