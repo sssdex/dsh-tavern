@@ -1,0 +1,8 @@
+# 本地运行与打包产物不入库
+node_modules/
+backups/
+dist/
+*.tgz
+*.log
+.DS_Store
+Thumbs.db

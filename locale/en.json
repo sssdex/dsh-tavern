@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Tavern",
+    "description": "A right-sidebar character-card panel: browse loaded SillyTavern cards, import or export cards, ask AI to supplement or edit a card the way you want, switch freely between original artwork and every past AI-generated cover, pick an opening, and start a roleplay with the tavern workspace preset. Also includes single-card and batch age processing with an optional minor-coded-wording pass (age only by default) and one-click undo of the last pass. Every edit creates a custom-namable version, and you can choose which version to start an opening with. You can also pick a model and ask AI with the built-in safe adult preset tavern-adult to write a new opening from your brief, preview it, and save it. This single plugin bundles the tavern prep, play and adult presets, card parser, reply formatting, scene backgrounds, model handoff and chat navigation without depending on other tavern plugins. It carries four settings-page switches: tavern presets, reply formatting, scene backgrounds, and the opening model handoff."
+  }
+}

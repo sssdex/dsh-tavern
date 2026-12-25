@@ -1,0 +1,60 @@
+{
+  "name": "@local/dsh-tavern",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "自包含的酒馆统一插件：角色卡面板、酒馆备卡/扮演/成人向预设、内置开场写作、回话排版、场景背景、模型接力与对话导航。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "tavern",
+    "sillytavern",
+    "roleplay",
+    "character-card"
+  ],
+  "icon": "./icon.svg",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./restrict": "./restrict.js",
+    "./tune": "./tune.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/cards.mjs",
+    "lib/handoff.mjs",
+    "lib/portrait.mjs",
+    "lib/presets.mjs",
+    "lib/rewind.mjs",
+    "lib/parse-card.cjs",
+    "lib/client.js",
+    "restrict.js",
+    "tune.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
+  "license": "MIT"
+}
